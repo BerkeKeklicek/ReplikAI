@@ -74,11 +74,12 @@ GAME_PROFILES: Dict[str, Dict[str, str]] = {
 
 @dataclass
 class CaptureRegion:
-    # Evrensel alt-orta altyazı şeridi (x: %13..%87, y: %73..%99 — GTA 5 %100 Safezone en alt satır dahil!)
-    left: int = 250
-    top: int = 790
-    width: int = 1420
-    height: int = 280
+    # 1920x1080 için tam ortalanmış saf altyazı şeridi (x: 420..1500, y: 870..1062)
+    # Sol alttaki Minimap/HUD (x < 360) ve sağ alttaki GTA 5 Telefonu (x > 1505) %100 dışarıda kalır!
+    left: int = 420
+    top: int = 870
+    width: int = 1080
+    height: int = 192
 
     def to_dict(self) -> Dict[str, int]:
         return {
@@ -145,13 +146,10 @@ class AppConfig:
             valid_keys = {f.name for f in cls.__dataclass_fields__.values()}
             filtered: Dict[str, Any] = {k: v for k, v in data.items() if k in valid_keys}
             cfg = cls(**filtered)
-            # Eski varsayılan bölge (y=820..1030) GTA 5 %100 Safezone alt satırını kestiği için otomatik genişlet
+            # Eski geniş varsayılan bölgeler (width=1400/1420) sağdaki GTA 5 telefonunu ve soldaki HUD'u
+            # içine aldığı için otomatik olarak saf ortalanmış altyazı şeridine (420, 870, 1080, 192) yükselt
             reg = cfg.capture_region or {}
-            if (
-                int(reg.get("left", 0)) in (250, 260)
-                and int(reg.get("width", 0)) in (1400, 1420)
-                and (int(reg.get("top", 0)) + int(reg.get("height", 0))) <= 1035
-            ):
+            if int(reg.get("left", 0)) in (250, 260) and int(reg.get("width", 0)) in (1400, 1420):
                 cfg.capture_region = CaptureRegion().to_dict()
                 cfg.pixel_diff_threshold = min(1.5, float(cfg.pixel_diff_threshold))
                 cfg.save(path)

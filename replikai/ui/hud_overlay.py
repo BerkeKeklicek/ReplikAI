@@ -204,10 +204,10 @@ class SpatialHUDOverlay(QWidget):
             return
 
         reg = map_region_to_game_window(self.config.capture_region, self.target_hwnd)
-        lx = float(reg.get("left", 250)) / dpr
-        ly = float(reg.get("top", 790)) / dpr
-        lw = max(240.0, float(reg.get("width", 1420)) / dpr)
-        lh = max(70.0, float(reg.get("height", 280)) / dpr)
+        lx = float(reg.get("left", 420)) / dpr
+        ly = float(reg.get("top", 870)) / dpr
+        lw = max(240.0, float(reg.get("width", 1080)) / dpr)
+        lh = max(70.0, float(reg.get("height", 192)) / dpr)
 
         sub_rect = QRectF(lx, ly, lw, lh)
 

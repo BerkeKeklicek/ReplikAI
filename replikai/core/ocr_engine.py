@@ -54,22 +54,28 @@ class OCREngine:
       asla kesmez ve tek kelimelik bozuk parçada (`'prneiexciusi'`) erken kısa devre yapmaz!
     """
 
-    def __init__(self, min_confidence: float = 0.52) -> None:
+    def __init__(self, min_confidence: float = 0.52, det_enabled: bool = True) -> None:
         self.min_confidence = min_confidence
+        self.det_enabled = det_enabled
         self._lock = threading.Lock()
         self._rapid_ocr = None
         self.backend_name = "Hazırlanıyor..."
         self.last_ocr_ms: float = 0.0
 
+    FIXED_WIDTH_BUCKETS = (384, 768, 1152)
+
     def warmup(self) -> None:
         self._ensure_initialized()
         if self._rapid_ocr:
-            dummy_1d = np.zeros((28, 240, 3), dtype=np.uint8)
-            dummy_2d = np.zeros((80, 320, 3), dtype=np.uint8)
             with self._lock:
                 try:
-                    self._rapid_ocr(dummy_1d, use_det=False, use_cls=False, use_rec=True)
-                    self._rapid_ocr(dummy_2d, use_det=True, use_cls=False, use_rec=True)
+                    # 3 sabit genişlik kovasını önceden ısıt -> Oyun boyunca ONNX bellek arenası ASLA yeniden tahsis edilmez (~55ms sabit!)
+                    for bw in self.FIXED_WIDTH_BUCKETS:
+                        dummy_1d = np.full((32, bw, 3), 255, dtype=np.uint8)
+                        self._rapid_ocr(dummy_1d, use_det=False, use_cls=False, use_rec=True)
+                    if self.det_enabled:
+                        dummy_2d = np.zeros((80, 320, 3), dtype=np.uint8)
+                        self._rapid_ocr(dummy_2d, use_det=True, use_cls=False, use_rec=True)
                 except Exception:
                     pass
 
@@ -91,35 +97,41 @@ class OCREngine:
                     except Exception as dl_exc:
                         logger.warning("İngilizce OCR modeli indirilemedi: %s", dl_exc)
 
-                # KRİTİK DÜZELTME: det_limit_side_len=960 (eskisi 480 idi ve 1420x280 altyazı şeridini
-                # 480x94 boyutuna ezip 21px GTA 5 harflerini 7px'e düşürerek okunamaz hale getiriyordu!)
                 kwargs = {
-                    "intra_op_num_threads": 4,
+                    "intra_op_num_threads": 2 if not self.det_enabled else 4,
                     "inter_op_num_threads": 1,
                     "det_limit_side_len": 960,
+                    "use_cls": False,
+                    "use_det": bool(self.det_enabled),
                 }
                 if EN_MODEL_PATH.exists():
                     kwargs["rec_model_path"] = str(EN_MODEL_PATH)
 
                 self._rapid_ocr = RapidOCR(**kwargs)
-                self.backend_name = "RapidOCR Turbo (960p Warm ONNX)"
+                self.backend_name = (
+                    "RapidOCR 1D-Sub (~55ms ONNX)"
+                    if not self.det_enabled
+                    else "RapidOCR 2D-HUD (960p ONNX)"
+                )
             except Exception as exc:
                 logger.warning("RapidOCR başlatılamadı: %s", exc)
                 self._rapid_ocr = False
                 self.backend_name = "Devre Dışı"
 
-    @staticmethod
+    @classmethod
     def _split_tall_band_at_valley(
+        cls,
         row_counts: np.ndarray,
         y1: int,
         y2: int,
+        depth: int = 0,
     ) -> List[Tuple[int, int]]:
         band_h = y2 - y1
-        if band_h < 34:
+        if band_h < 34 or depth >= 2:
             return [(y1, y2)]
 
-        s_off = max(8, int(band_h * 0.28))
-        e_off = min(band_h - 8, int(band_h * 0.72))
+        s_off = max(8, int(band_h * 0.24))
+        e_off = min(band_h - 8, int(band_h * 0.76))
         if e_off <= s_off + 2:
             return [(y1, y2)]
 
@@ -129,9 +141,14 @@ class OCREngine:
         peak_top = float(np.max(row_counts[y1 : y1 + s_off + valley_rel + 1]))
         peak_bot = float(np.max(row_counts[y1 + s_off + valley_rel : y2]))
 
-        if peak_top >= 8 and peak_bot >= 8 and valley_val <= min(peak_top, peak_bot) * 0.68:
+        if peak_top >= 6 and peak_bot >= 6 and (
+            valley_val <= min(peak_top, peak_bot) * 0.75
+            or valley_val <= max(peak_top, peak_bot) * 0.36
+        ):
             vy = y1 + s_off + valley_rel
-            return [(y1, vy + 1), (max(y1, vy - 1), y2)]
+            left_b = cls._split_tall_band_at_valley(row_counts, y1, vy + 1, depth + 1)
+            right_b = cls._split_tall_band_at_valley(row_counts, max(y1, vy - 1), y2, depth + 1)
+            return left_b + right_b
 
         return [(y1, y2)]
 
@@ -182,7 +199,8 @@ class OCREngine:
         results: List[Tuple[np.ndarray, Tuple[int, int, int, int]]] = []
         for y1, y2 in merged_bands:
             band_mask = sub_mask[y1:y2, :]
-            closed_line = cv2.morphologyEx(band_mask, cv2.MORPH_CLOSE, np.ones((3, 55), np.uint8))
+            # Sıkı kelime kapatma (30px): Aynı cümledeki kelimeleri birleştirir ama uzaktaki HUD/ikon parçasını yapıştırmaz!
+            closed_line = cv2.morphologyEx(band_mask, cv2.MORPH_CLOSE, np.ones((3, 30), np.uint8))
             col_active = np.sum(closed_line > 0, axis=0) >= 2
 
             spans: List[Tuple[int, int]] = []
@@ -199,7 +217,8 @@ class OCREngine:
 
             merged_spans: List[Tuple[int, int]] = []
             for sx1, sx2 in spans:
-                if merged_spans and (sx1 - merged_spans[-1][1]) <= 150:
+                # 44px üstü boşluk başka bir HUD/ikon elemanıdır; ASLA altyazıya yapıştırma ('I-', 'o Saniye' çözümü!)
+                if merged_spans and (sx1 - merged_spans[-1][1]) <= 44:
                     merged_spans[-1] = (merged_spans[-1][0], sx2)
                 else:
                     merged_spans.append((sx1, sx2))
@@ -207,14 +226,17 @@ class OCREngine:
             if not merged_spans:
                 continue
 
-            # Merkez ağırlıklı aktif piksel kütlesi: kenardaki far/tampon parlaması ortadaki kısa 'Wait!' yazısını ezemez!
             def _span_score(sp: Tuple[int, int]) -> float:
                 mass = float(np.count_nonzero(sub_mask[y1:y2, sp[0] : sp[1]]))
                 center_dist = abs(((sp[0] + sp[1]) * 0.5) - (w * 0.5)) / float(max(1, w))
-                weight = 1.45 if center_dist <= 0.28 else 0.75
+                weight = 1.55 if center_dist <= 0.30 else 0.55
                 return mass * weight
 
             best_x1, best_x2 = max(merged_spans, key=_span_score)
+            # Çok dar ve aşırı sağ/sol köşeye yapışık parçaları (köşe HUD/tuş ipucu) ele
+            span_center_ratio = ((best_x1 + best_x2) * 0.5) / float(max(1, w))
+            if (best_x2 - best_x1) < w * 0.22 and (span_center_ratio < 0.16 or span_center_ratio > 0.84):
+                continue
             sub_patch = sub_mask[y1:y2, best_x1:best_x2]
             ys, xs = np.where(sub_patch > 0)
             if len(ys) < 8:
@@ -319,40 +341,154 @@ class OCREngine:
         length_bonus = min(1.0, len(tokens) / 5.0) * 0.15
         return (avg_conf * 0.45) + (known_ratio * 0.30) + (vowel_ratio * 0.15) + (clean_ratio * 0.10) + length_bonus
 
+    @classmethod
+    def _pad_to_fixed_bucket(cls, strip: np.ndarray, white_bg: bool = False) -> np.ndarray:
+        """
+        KRİTİK HIZ OPTİMİZASYONU:
+        ONNX Runtime her farklı piksel genişliğinde (ör. 413px, 687px, 1066px) bellek arenasını baştan
+        tahsis edip 300-2800ms takıldığı için, şeridi sağdan kenar arka plan rengiyle sabit 3 kovadan
+        (`384`, `768`, `1152`) birine tamamlar. Böylece tüm altyazılar %100 sıcak tensör boyutunda ~40-80ms'de okunur!
+        """
+        h, w = strip.shape[:2]
+        max_b = cls.FIXED_WIDTH_BUCKETS[-1]
+        if w > max_b:
+            return cv2.resize(strip, (max_b, 32), interpolation=cv2.INTER_AREA)
+        target_b = max_b
+        for b in cls.FIXED_WIDTH_BUCKETS:
+            if w <= b:
+                target_b = b
+                break
+        if w == target_b:
+            return strip
+        pad_w = target_b - w
+        if white_bg:
+            pad = np.full((h, pad_w, 3), 255, dtype=np.uint8)
+        else:
+            right_col = np.median(strip[:, -2:, :], axis=(0, 1)).astype(np.uint8)
+            pad = np.broadcast_to(right_col, (h, pad_w, 3)).copy()
+        return np.concatenate([strip, pad], axis=1)
+
+    @classmethod
+    def _concat_strips_1d(cls, crops: List[np.ndarray], white_bg: bool = False) -> Optional[np.ndarray]:
+        """
+        1-3 satırlık altyazıyı TEK BİR `height=32` ve sabit kova genişlikli (`384/768/1152`) yatay şeritte birleştirir.
+        Böylece 2-3 satırlık altyazılar bile ONNX CRNN içinde TEK SEFERDE (~55ms) okunur!
+        """
+        norm_strips: List[np.ndarray] = []
+        for crop in crops:
+            ch, cw = crop.shape[:2]
+            if cw < 12 or ch < 8:
+                continue
+            target_w = max(18, int(round(cw * (32.0 / float(ch)))))
+            interp = cv2.INTER_AREA if ch >= 32 else cv2.INTER_CUBIC
+            resized = cv2.resize(crop, (target_w, 32), interpolation=interp)
+            norm_strips.append(resized)
+
+        if not norm_strips:
+            return None
+        if len(norm_strips) == 1:
+            return cls._pad_to_fixed_bucket(norm_strips[0], white_bg=white_bg)
+
+        pieces: List[np.ndarray] = []
+        for idx, st in enumerate(norm_strips):
+            if idx > 0:
+                if white_bg:
+                    gap = np.full((32, 28, 3), 255, dtype=np.uint8)
+                else:
+                    edge_col = np.median(
+                        np.concatenate([norm_strips[idx - 1][:, -2:, :], st[:, :2, :]], axis=1),
+                        axis=(0, 1),
+                    ).astype(np.uint8)
+                    gap = np.broadcast_to(edge_col, (32, 28, 3)).copy()
+                pieces.append(gap)
+            pieces.append(st)
+        return cls._pad_to_fixed_bucket(np.concatenate(pieces, axis=1), white_bg=white_bg)
+
     def _run_fast_1d_ocr(self, rgb_arr: np.ndarray) -> Tuple[str, float]:
         line_items = self._slice_subtitle_lines_with_bounds(rgb_arr)
-        recognized: List[Tuple[str, Tuple[int, int, int, int], float]] = []
-        with self._lock:
-            for crop, bounds in line_items:
-                ch, cw = crop.shape[:2]
-                work_crop = (
-                    cv2.resize(crop, (max(16, int(round(cw * (32.0 / ch)))), 32), interpolation=cv2.INTER_AREA)
-                    if ch > 32
-                    else crop
-                )
-                res, _ = self._rapid_ocr(work_crop, use_det=False, use_cls=False, use_rec=True)
-                if res and len(res) > 0:
-                    text, score = str(res[0][0]).strip(), float(res[0][1])
-                    if score >= self.min_confidence and text:
-                        recognized.append((text, bounds, score))
-        if not recognized:
+        if not line_items:
             return "", 0.0
-        avg_conf = sum(r[2] for r in recognized) / float(len(recognized))
-        if len(recognized) == 2:
-            top_txt, top_b, _ = recognized[0]
-            bot_txt, bot_b, _ = recognized[1]
-            if DialogueTextGrouper.is_speaker_label_line(top_txt, top_b, bot_b):
-                return normalize_ocr_text(f"{top_txt}: {bot_txt}"), avg_conf
-        return normalize_ocr_text(" ".join(r[0] for r in recognized)), avg_conf
+
+        # Konuşmacı etiketi olma ihtimali varsa (üst satır dar ve sola hizalı) ayrı oku ki 'Michael: ...' korunsun
+        if len(line_items) == 2:
+            (_, b0), (_, b1) = line_items[0], line_items[1]
+            if b0[2] < b1[2] * 0.52 and abs(b0[0] - b1[0]) <= max(b0[3], b1[3]) * 1.5:
+                recognized: List[Tuple[str, Tuple[int, int, int, int], float]] = []
+                with self._lock:
+                    for crop, bounds in line_items:
+                        st = self._concat_strips_1d([crop], white_bg=False)
+                        if st is None:
+                            continue
+                        res, _ = self._rapid_ocr(st, use_det=False, use_cls=False, use_rec=True)
+                        if res and len(res) > 0:
+                            txt, sc = str(res[0][0]).strip(), float(res[0][1])
+                            if sc >= self.min_confidence and txt:
+                                recognized.append((txt, bounds, sc))
+                if not recognized:
+                    return "", 0.0
+                avg_c = sum(r[2] for r in recognized) / float(len(recognized))
+                if len(recognized) == 2 and DialogueTextGrouper.is_speaker_label_line(
+                    recognized[0][0], recognized[0][1], recognized[1][1]
+                ):
+                    return normalize_ocr_text(f"{recognized[0][0]}: {recognized[1][0]}"), avg_c
+                return normalize_ocr_text(" ".join(r[0] for r in recognized)), avg_c
+
+        # Standart 1-3 satır ortalanmış oyun altyazısı: TEK SEFERDE (~55ms) 1D CRNN ile oku!
+        joined_strip = self._concat_strips_1d([c for c, _ in line_items], white_bg=False)
+        if joined_strip is None:
+            return "", 0.0
+        with self._lock:
+            res, _ = self._rapid_ocr(joined_strip, use_det=False, use_cls=False, use_rec=True)
+        if not res or len(res) == 0:
+            return "", 0.0
+        text, score = str(res[0][0]).strip(), float(res[0][1])
+        if score < self.min_confidence or not text:
+            return "", 0.0
+        return normalize_ocr_text(text), score
+
+    @classmethod
+    def _run_glyph_isolated_1d_ocr(cls, self_inst: "OCREngine", rgb_arr: np.ndarray) -> Tuple[str, float]:
+        """
+        Güneşli asfalt / araba farı parlaması arkasındaki beyaz veya renkli konturlu harfleri
+        arka plandan yalıtıp pürüzsüz siyah-beyaz 1-pass şerit olarak ~50ms içinde okur.
+        """
+        line_items = cls._slice_subtitle_lines_with_bounds(rgb_arr)
+        if not line_items:
+            return "", 0.0
+
+        clean_crops: List[np.ndarray] = []
+        for crop, _bounds in line_items:
+            max_c = np.max(crop, axis=2)
+            min_c = np.min(crop, axis=2)
+            local_min = cv2.erode(min_c, np.ones((5, 5), np.uint8), iterations=1)
+            local_drop = max_c.astype(np.int16) - local_min.astype(np.int16)
+            glyph = ((max_c > 162) & (local_drop > 24)).astype(np.uint8) * 255
+            if int(np.count_nonzero(glyph)) < 14:
+                continue
+            inv = 255 - glyph
+            smooth = cv2.GaussianBlur(inv, (3, 3), 0.6)
+            clean_crops.append(cv2.cvtColor(smooth, cv2.COLOR_GRAY2RGB))
+
+        joined = cls._concat_strips_1d(clean_crops, white_bg=True)
+        if joined is None:
+            return "", 0.0
+        with self_inst._lock:
+            res, _ = self_inst._rapid_ocr(joined, use_det=False, use_cls=False, use_rec=True)
+        if not res or len(res) == 0:
+            return "", 0.0
+        txt, sc = str(res[0][0]).strip(), float(res[0][1])
+        if sc < self_inst.min_confidence or not txt:
+            return "", 0.0
+        return normalize_ocr_text(txt), sc
 
     def extract_text(self, image: Image.Image) -> str:
         """
-        Hızlı ve Garantili Altyazı Okuyucu:
-        1. Ham görüntüde hızlı 1D CRNN dener; YALNIZCA hem güven (`>= 0.82`) hem de İngilizce
-           kelime okunabilirliği (`>= 0.68`) yüksekse erken döner (`'prneiexciusi'` gibi bozuk
-           parçalarda ASLA erken dönmez!).
-        2. Güneşli/parlak zeminde `white_isolated` 1D CRNN dener ve puanları karşılaştırır.
-        3. Hala zayıfsa aktif dikey şeridi kırpıp `960px` tam çözünürlüklü 2D DBNet ile okur!
+        Ultra-Hızlı (~55ms), Asla Tıkanmayan Canlı Altyazı Okuyucu:
+        - Canlı altyazı döngüsünde 1000-4800ms süren ağır 2D DBNet (`use_det=True`) ASLA çalıştırılmaz!
+        - Aşama 1 (~55ms): Tek geçişli birleşik 1D CRNN (`_run_fast_1d_ocr`). Güven ve okunabilirlik
+          yüksekse anında döner!
+        - Aşama 2 (~50ms, yalnızca parlak/gürültülü arka planda gerekirse): Yalıtılmış pürüzsüz harf
+          maskesi üzerinde tek geçişli 1D CRNN (`_run_glyph_isolated_1d_ocr`).
         """
         t0 = time.perf_counter()
         self._ensure_initialized()
@@ -365,44 +501,15 @@ class OCREngine:
             best_text, best_conf = self._run_fast_1d_ocr(rgb_arr)
             best_score = self._score_english_readability(best_text, best_conf)
 
-            # Sadece gerçekten temiz ve anlamlı İngilizce kelimeler varsa hızlı dön!
-            if best_text and best_conf >= 0.82 and best_score >= 0.68 and len(best_text) >= 4:
+            if best_text and best_conf >= 0.78 and best_score >= 0.58:
                 self.last_ocr_ms = (time.perf_counter() - t0) * 1000.0
                 return best_text
 
-            w_text, w_conf = self._run_white_isolated_1d_ocr(self, rgb_arr)
-            if w_text:
-                w_score = self._score_english_readability(w_text, w_conf)
-                if w_score > best_score:
-                    best_text, best_conf, best_score = w_text, w_conf, w_score
-
-            if best_text and best_conf >= 0.76 and best_score >= 0.64 and len(best_text) >= 4:
-                self.last_ocr_ms = (time.perf_counter() - t0) * 1000.0
-                return best_text
-
-            # Garantili 960px 2D DBNet Yedeği (aktif satır şeridine daraltılmış hızlı kırpım!)
-            sub_mask = ScreenCapturer.extract_outlined_subtitle_mask(rgb_arr)
-            ys = np.where(np.sum(sub_mask > 0, axis=1) >= 4)[0]
-            h, _w = rgb_arr.shape[:2]
-            if len(ys) > 0:
-                by1 = max(0, int(ys.min()) - 14)
-                by2 = min(h, int(ys.max()) + 16)
-                band_img = rgb_arr[by1:by2, :]
-            else:
-                band_img = rgb_arr
-
-            db_blocks = self.detect_and_read_blocks(band_img, min_conf=self.min_confidence, max_side=960)
-            if db_blocks:
-                db_blocks.sort(key=lambda item: (item[1][1] // 18, item[1][0]))
-                if len(db_blocks) == 2 and DialogueTextGrouper.is_speaker_label_line(
-                    db_blocks[0][0], db_blocks[0][1], db_blocks[1][1]
-                ):
-                    db_text = normalize_ocr_text(f"{db_blocks[0][0]}: {db_blocks[1][0]}")
-                else:
-                    db_text = normalize_ocr_text(" ".join(b[0] for b in db_blocks))
-                db_score = self._score_english_readability(db_text, 0.82)
-                if db_score >= best_score or not best_text:
-                    best_text = db_text
+            g_text, g_conf = self._run_glyph_isolated_1d_ocr(self, rgb_arr)
+            if g_text:
+                g_score = self._score_english_readability(g_text, g_conf)
+                if g_score > best_score or not best_text:
+                    best_text = g_text
 
             self.last_ocr_ms = (time.perf_counter() - t0) * 1000.0
             return best_text

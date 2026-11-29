@@ -10,6 +10,7 @@ import sys
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
+from replikai.core.game_window import set_process_gaming_friendly_priority
 from replikai.ui.dashboard import ReplikAIDashboard
 
 
@@ -65,6 +66,7 @@ def enable_windows_dpi_awareness() -> None:
 def main() -> None:
     os.chdir(Path(__file__).resolve().parent)
     ensure_admin_privileges_for_game_overlay()
+    set_process_gaming_friendly_priority()
     enable_windows_dpi_awareness()
 
     # Windows 11 %125/%150 DPI ölçeklemede Qt6 kesirli piksel yuvarlama kaymasını engelle

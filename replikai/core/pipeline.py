@@ -37,13 +37,19 @@ if not _pipe_logger.handlers:
     _pipe_logger.setLevel(logging.INFO)
 
 from replikai.config import AppConfig
-from replikai.core.cache import TranslationCache, is_similar_text, normalize_ocr_text
+from replikai.core.cache import (
+    TranslationCache,
+    is_similar_text,
+    is_valid_subtitle_candidate,
+    normalize_ocr_text,
+)
 from replikai.core.capture import ScreenCapturer
 from replikai.core.dialogue_grouper import DialogueTextGrouper
 from replikai.core.frame_gate import FrameGate
 from replikai.core.game_packs import GamePackStore
 from replikai.core.game_window import (
     auto_detect_running_game,
+    disable_current_thread_ecoqos,
     get_active_game_window_rect,
     is_cursor_visible,
     is_escape_key_pressed,
@@ -85,7 +91,10 @@ class TranslationPipeline:
         self.on_hud_patches = on_hud_patches
 
         self.capturer = ScreenCapturer()
-        self.ocr = OCREngine()
+        # KRİTİK İZOLASYON: Katman 1 (Canlı Altyazı) kendi özel 1D CRNN motorunu (~55ms) kullanır;
+        # Katman 2/3 (Köşe Kartı & Alt+M Menü) ise ayrı `hud_ocr` 2D DBNet motorunu kullanır — birbirini ASLA kilitlemez!
+        self.ocr = OCREngine(det_enabled=False)
+        self.hud_ocr = OCREngine(det_enabled=True)
         self.cache = TranslationCache()
         self.game_packs = GamePackStore()
         self.frame_gate = FrameGate(stuck_after_ms=12_000)
@@ -122,16 +131,19 @@ class TranslationPipeline:
         self._warmup_lock = threading.Lock()
         self._warmed_up = False
 
+        set_process_gaming_friendly_priority()
         threading.Thread(target=self.warmup, daemon=True).start()
 
     def warmup(self) -> None:
         if self._warmed_up:
             return
+        disable_current_thread_ecoqos()
         with self._warmup_lock:
             if self._warmed_up:
                 return
             self.ocr.warmup()
             self.translator.warmup()
+            self.hud_ocr.warmup()
             self._warmed_up = True
 
     @property
@@ -362,10 +374,10 @@ class TranslationPipeline:
                 self.capturer.allow_fadein_recheck()
             return None
 
-        # 3D yol/plaka/far yansıması gürültüsünün (ör. "IIl", "00", "||") ağa gidip kota harcamasını engelle:
+        # 3D yol/plaka/far yansıması, tabela logosu ('ENERGEN') ve tuş çubuğu gürültülerini 0.0ms'de ele:
         alpha_chars = [c for c in cleaned if c.isalpha()]
         has_vowel = any(c.lower() in "aeiouy" for c in alpha_chars)
-        if len(alpha_chars) < 3 or not has_vowel:
+        if len(alpha_chars) < 3 or not has_vowel or not is_valid_subtitle_candidate(cleaned):
             if not force:
                 self.capturer.allow_fadein_recheck()
             return None
@@ -497,23 +509,29 @@ class TranslationPipeline:
 
         self._corner_last_mask_fp = small_mask
 
-        # Küçük kırpım üzerinde (~55ms) gerçek 2D DBNet çalıştır!
-        raw_blocks = self.ocr.detect_and_read_blocks(corner_rgb, min_conf=0.56, max_side=640)
+        # Küçük kırpım üzerinde (~55ms) izole `hud_ocr` 2D DBNet çalıştır (Canlı altyazıyı ASLA bekletmez!)
+        raw_blocks = self.hud_ocr.detect_and_read_blocks(corner_rgb, min_conf=0.58, max_side=640)
         if not raw_blocks:
             return
 
         grouped = self.hud_radar.group_dbnet_blocks(raw_blocks, offset_x=cx, offset_y=cy)
-        # Nino CornerBlock.tipBox filtresi: 1-2 kelimelik gürültüyü ve dikey harita etiketlerini ele!
-        filtered_grouped = [
-            item
-            for item in grouped
+        # Nino CornerBlock.tipBox + Koyu Bilgi Kartı Kutusu filtresi (gökyüzü/ağaç/menü başlıklarını eler!)
+        filtered_grouped = []
+        sh, sw = corner_rgb.shape[:2]
+        for item in grouped:
+            txt_g, (ax, ay, aw, ah), nlines_g = item
+            lx1, ly1 = max(0, ax - cx), max(0, ay - cy)
+            lx2, ly2 = min(sw, lx1 + aw), min(sh, ly1 + ah)
+            sub_patch = corner_rgb[ly1:ly2, lx1:lx2]
+            if sub_patch.size > 0 and float(np.mean(sub_patch)) > 110.0:
+                continue
             if DialogueTextGrouper.is_valid_corner_tip_block(
-                item[0],
-                item[1],
-                num_lines=item[2],
-                is_known_glossary=bool(self.hud_radar.lookup_instant_glossary(item[0])),
-            )
-        ]
+                txt_g,
+                (ax, ay, aw, ah),
+                num_lines=nlines_g,
+                is_known_glossary=bool(self.hud_radar.lookup_instant_glossary(txt_g)),
+            ):
+                filtered_grouped.append(item)
         if not filtered_grouped:
             return
 
@@ -583,8 +601,8 @@ class TranslationPipeline:
                 self._clear_menu_patches_immediately()
                 return []
 
-            # Gerçek 2D DBNet (`use_det=True`) ile TAM EKRAN tarama (14 kutu limiti YOK!)
-            raw_blocks = self.ocr.detect_and_read_blocks(full_rgb, min_conf=0.55, max_side=1280)
+            # Gerçek 2D DBNet (`use_det=True`) ile TAM EKRAN tarama (izole `hud_ocr`, altyazıyı bekletmez!)
+            raw_blocks = self.hud_ocr.detect_and_read_blocks(full_rgb, min_conf=0.55, max_side=1280)
             if not raw_blocks:
                 self._menu_patches = []
                 if self.on_hud_patches:
@@ -631,17 +649,16 @@ class TranslationPipeline:
 
     def _loop(self) -> None:
         """
-        Katman 1: Ultra-Hızlı (~50ms), ASLA DURMAYAN Anlık Altyazı Kanalı.
-        Menü veya radyo tekeri durumlarından tamamen bağımsızdır; oyun boyunca asla kilitlenmez!
+        Katman 1: Ultra-Hızlı (~45ms), ASLA DURMAYAN Anlık Altyazı Kanalı.
+        P-Core + Anti-EcoQoS korumalıdır; menü veya radyo tekerinden bağımsızdır ve asla yavaşlamaz!
         """
+        disable_current_thread_ecoqos()
         tick_counter = 0
         while self._running:
             t_start = time.perf_counter()
             tick_counter += 1
-            if tick_counter % 50 == 1:
+            if tick_counter % 60 == 1:
                 self._auto_detect_game_hwnd()
-            if tick_counter % 150 == 0:
-                threading.Thread(target=self.translator.warmup, daemon=True).start()
             try:
                 with self._sub_lock:
                     self.process_single_frame(force=False)
@@ -650,10 +667,9 @@ class TranslationPipeline:
                     self.on_status(f"Hata: {exc}")
 
             elapsed = time.perf_counter() - t_start
-            # Küçük altyazı şeridi (<0.6ms GDI) için 50ms anlık tarama (boşta 90ms)
-            base_interval = 0.050
-            adaptive_interval = 0.090 if self._idle_cycles >= 30 else base_interval
-            sleep_for = max(0.015, adaptive_interval - elapsed)
+            base_interval = 0.045
+            adaptive_interval = 0.080 if self._idle_cycles >= 30 else base_interval
+            sleep_for = max(0.012, adaptive_interval - elapsed)
             time.sleep(sleep_for)
 
     def _hud_loop(self) -> None:
@@ -664,6 +680,7 @@ class TranslationPipeline:
           (<30ms) tüm menü yamaları ekrandan anında silinir.
         - Normal oynanışta yalnızca hafif Katman 2 (Sol-Üst Köşe Bilgi Kartı) çalışır.
         """
+        disable_current_thread_ecoqos()
         while self._running:
             t_start = time.perf_counter()
             try:
@@ -683,7 +700,7 @@ class TranslationPipeline:
                 pass
 
             elapsed = time.perf_counter() - t_start
-            target_sleep = 0.25 if self._menu_patches else 0.65
+            target_sleep = 0.25 if self._menu_patches else 1.20
             remaining = max(0.06, target_sleep - elapsed)
             steps = max(1, int(remaining / 0.030))
             for _ in range(steps):

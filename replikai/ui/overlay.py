@@ -329,12 +329,15 @@ class SubtitleOverlay(QWidget):
 
         if not enabled:
             self.show()
+            if not self._topmost_timer.isActive():
+                self._topmost_timer.start(500)
             if not self._has_active_text:
                 self.translated_label.setText("Altyazı Alanını Oyundaki / Videodaki Altyazının Üzerine Sürükleyin")
                 self.translated_label.setVisible(True)
         else:
             # Kilitli modda canlı altyazıyı zaten oyun üstünde %100 çalışan SpatialHUDOverlay çiziyor;
-            # ikinci bir HWND_TOPMOST penceresinin Z-sırası yarışı yapmaması için bu rehber penceresini gizle!
+            # gizli pencerede zamanlayıcıyı durdur ki UI thread'i gereksiz Win32 çağrısı yapmasın!
+            self._topmost_timer.stop()
             self.hide()
             return
 

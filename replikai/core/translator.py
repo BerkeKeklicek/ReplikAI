@@ -41,13 +41,23 @@ class GameTranslator:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self._context_history: Deque[Tuple[str, str, float]] = deque(maxlen=6)
-        self._lock = threading.Lock()
+        self._sub_lock = threading.Lock()
+        self._batch_lock = threading.Lock()
         self._cooldown_until: Dict[str, float] = {}
-        self._session = requests.Session()
+        self._last_sub_net_ts: float = 0.0
+        self._keepalive_started: bool = False
+
+        # Canlı altyazı (Katman 1) ve Menü/HUD (Katman 2/3) için BİRBİRİNİ ASLA BEKLETMEYEN 2 ayrı oturum!
+        self._session = self._create_fast_session()
+        self._batch_session = self._create_fast_session()
+
+    @staticmethod
+    def _create_fast_session() -> requests.Session:
+        sess = requests.Session()
         adapter = HTTPAdapter(pool_connections=6, pool_maxsize=12, max_retries=0)
-        self._session.mount("https://", adapter)
-        self._session.mount("http://", adapter)
-        self._session.headers.update(
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        sess.headers.update(
             {
                 "Connection": "keep-alive",
                 "User-Agent": (
@@ -56,6 +66,7 @@ class GameTranslator:
                 ),
             }
         )
+        return sess
 
     def _is_endpoint_ready(self, name: str) -> bool:
         return time.monotonic() >= self._cooldown_until.get(name, 0.0)
@@ -63,17 +74,46 @@ class GameTranslator:
     def _trip_cooldown(self, name: str, seconds: float = 90.0) -> None:
         self._cooldown_until[name] = time.monotonic() + seconds
 
-    def warmup(self) -> None:
-        """IPv4 Keep-Alive TLS 1.3 oturumunu önceden açarak çeviri gecikmesini ~105ms seviyesine indirir."""
-        with self._lock:
+    def _keepalive_loop(self) -> None:
+        """
+        Google `clients5` sunucusu ~2.6 saniye boşta kalan TLS soketini kapattığı için,
+        1.8 saniyede bir yalnızca hat boştaysa soketi sıcak tutar -> her altyazı ~85ms içinde anında çevrilir!
+        """
+        while True:
+            time.sleep(1.8)
+            if (time.monotonic() - self._last_sub_net_ts) < 1.7:
+                continue
+            if not self._is_endpoint_ready("clients5"):
+                continue
+            if not self._sub_lock.acquire(blocking=False):
+                continue
             try:
                 self._session.get(
                     "https://clients5.google.com/translate_a/t",
-                    params={"client": "dict-chrome-ex", "sl": "auto", "tl": "tr", "q": "ok"},
-                    timeout=2.0,
+                    params={"client": "dict-chrome-ex", "sl": "en", "tl": "tr", "q": "ok"},
+                    timeout=1.4,
                 )
+                self._last_sub_net_ts = time.monotonic()
             except Exception:
                 pass
+            finally:
+                self._sub_lock.release()
+
+    def warmup(self) -> None:
+        """IPv4 Keep-Alive TLS 1.3 oturumunu açar ve arka plan sıcak-tutma döngüsünü başlatır."""
+        with self._sub_lock:
+            try:
+                self._session.get(
+                    "https://clients5.google.com/translate_a/t",
+                    params={"client": "dict-chrome-ex", "sl": "en", "tl": "tr", "q": "ok"},
+                    timeout=1.8,
+                )
+                self._last_sub_net_ts = time.monotonic()
+            except Exception:
+                pass
+        if not self._keepalive_started:
+            self._keepalive_started = True
+            threading.Thread(target=self._keepalive_loop, daemon=True).start()
 
     def _recent_scene_pairs(self, max_age_sec: float = 35.0) -> List[Tuple[str, str]]:
         now = time.perf_counter()
@@ -287,16 +327,17 @@ class GameTranslator:
         return out or None
 
     def _call_clients5(self, text: str, tl: str) -> Optional[str]:
-        """Birincil Ultra-Hızlı Motor (~105ms IPv4 Keep-Alive, `gtx`'ten bağımsız kota havuzu)."""
+        """Birincil Ultra-Hızlı Motor (~85ms Sıcak IPv4 Keep-Alive, Menü/HUD isteklerinden yalıtılmış!)."""
         if not self._is_endpoint_ready("clients5"):
             return None
         try:
-            with self._lock:
+            with self._sub_lock:
                 resp = self._session.get(
                     "https://clients5.google.com/translate_a/t",
                     params={"client": "dict-chrome-ex", "sl": "auto", "tl": tl, "q": text},
-                    timeout=1.8,
+                    timeout=1.6,
                 )
+                self._last_sub_net_ts = time.monotonic()
             if resp.status_code == 429:
                 self._trip_cooldown("clients5", 75.0)
                 return None
@@ -321,11 +362,11 @@ class GameTranslator:
         if not self._is_endpoint_ready("gtx"):
             return None
         try:
-            with self._lock:
+            with self._sub_lock:
                 resp = self._session.get(
                     "https://translate.googleapis.com/translate_a/single",
                     params={"client": "gtx", "sl": "auto", "tl": tl, "dt": "t", "q": text},
-                    timeout=2.0,
+                    timeout=1.8,
                 )
             if resp.status_code == 429:
                 self._trip_cooldown("gtx", 120.0)
@@ -348,11 +389,11 @@ class GameTranslator:
         if not self._is_endpoint_ready("mymemory"):
             return None
         try:
-            with self._lock:
+            with self._sub_lock:
                 resp = self._session.get(
                     "https://api.mymemory.translated.net/get",
                     params={"q": text[:450], "langpair": f"en|{tl}"},
-                    timeout=2.5,
+                    timeout=2.2,
                 )
             if resp.status_code == 429:
                 self._trip_cooldown("mymemory", 120.0)
@@ -400,12 +441,12 @@ class GameTranslator:
             chunk = texts[start : start + chunk_size]
             clean_chunk = [normalize_ocr_text(t).replace("\n", " ").strip() for t in chunk]
 
-            # 1. Birincil: clients5 GET toplu çeviri (~115ms IPv4 Keep-Alive, sıfır 429!)
+            # 1. Birincil: clients5 GET toplu çeviri (~115ms IPv4 Keep-Alive, altyazı soketinden bağımsız _batch_session!)
             if self._is_endpoint_ready("clients5"):
                 try:
                     payload = "\n ||| \n".join(clean_chunk)
-                    with self._lock:
-                        resp = self._session.get(
+                    with self._batch_lock:
+                        resp = self._batch_session.get(
                             "https://clients5.google.com/translate_a/t",
                             params={"client": "dict-chrome-ex", "sl": "auto", "tl": tl, "q": payload},
                             timeout=3.0,
@@ -438,8 +479,8 @@ class GameTranslator:
             if self._is_endpoint_ready("gtx"):
                 try:
                     payload = "\n ||| \n".join(clean_chunk)
-                    with self._lock:
-                        resp = self._session.get(
+                    with self._batch_lock:
+                        resp = self._batch_session.get(
                             "https://translate.googleapis.com/translate_a/single",
                             params={"client": "gtx", "sl": "auto", "tl": tl, "dt": "t", "q": payload},
                             timeout=3.5,

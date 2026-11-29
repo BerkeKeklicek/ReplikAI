@@ -59,7 +59,30 @@ SHORT_VALID_ENGLISH_EXCLAMATIONS = {
     "wait", "stop", "help", "what", "yeah", "okay", "sure", "shit",
     "fuck", "damn", "move", "nice", "good", "dead", "fire", "jump",
     "hide", "look", "come", "back", "here", "stay", "fine", "well",
-    "nope", "whoa", "hold", "open", "shut", "kill", "go",
+    "nope", "whoa", "hold", "open", "shut", "kill", "go", "hello",
+    "sorry", "thanks", "please", "listen", "watch", "drive", "shoot",
+}
+
+KEYBIND_BAR_TOKENS = {
+    "caps", "tab", "esc", "backspace", "pgup", "pgdn", "lshift", "rshift",
+    "spacebar", "numpad", "hide menu", "rockstar games",
+}
+
+CORE_DIALOGUE_STOPWORDS = {
+    "the", "be", "to", "of", "and", "a", "in", "that", "have", "i", "it", "for", "not", "on", "with",
+    "he", "as", "you", "do", "at", "this", "but", "his", "by", "from", "they", "we", "say", "her",
+    "she", "or", "an", "will", "my", "one", "all", "would", "there", "their", "what", "so", "up",
+    "out", "if", "about", "who", "get", "which", "go", "me", "when", "make", "can", "like", "time",
+    "no", "just", "him", "know", "take", "into", "your", "good", "some", "could", "them", "see",
+    "then", "now", "look", "only", "come", "its", "over", "think", "back", "after", "how", "our",
+    "well", "way", "want", "because", "any", "give", "us", "is", "are", "was", "were", "been", "has",
+    "had", "did", "does", "got", "going", "need", "let", "lets", "hey", "here", "where", "why",
+    "wait", "stop", "right", "man", "car", "kill", "dead", "money", "shit", "fuck", "hell", "damn",
+    "please", "sorry", "thanks", "thank", "yes", "yeah", "okay", "sure", "really", "never", "still",
+    "keep", "hold", "leave", "call", "tell", "said", "talk", "listen", "find", "police", "cops",
+    "officers", "route", "current", "location", "problem", "driver", "driver's", "i'm", "don't",
+    "we're", "you're", "it's", "that's", "can't", "won't", "didn't", "stay", "northern", "kingdom",
+    "fallen", "gate", "locked", "hola", "amigos", "vamos",
 }
 
 
@@ -76,7 +99,9 @@ def normalize_ocr_text(text: str) -> str:
     # Arka plan/kontur kaynaklı anlamsız OCR ses/harf gürültülerini temizle ('h NGH!', 'u GHgh!', 'UR')
     cleaned = re.sub(r"\b(?:[uUhH]\s+)?(?:NGH|GHgh|HH|UR)\b[!?.]*", "", cleaned)
     cleaned = re.sub(r"\bWhoeuer\b", "Whoever", cleaned, flags=re.IGNORECASE)
-    # Cümle başındaki tek harfli tuş/ikon gürültülerini temizle ('D You are through...' -> 'You are through...')
+    # Cümle başındaki tek harfli tuş/ikon/tire gürültülerini temizle ('I- Thank you' veya 'D You are...' -> 'Thank you')
+    cleaned = re.sub(r"^[A-Za-z]\s*[-|~]+\s+(?=[A-Z][a-z])", "", cleaned)
+    cleaned = re.sub(r"^(?:[oO0]\s+)?[Ss]aniye\s+", "", cleaned)
     cleaned = re.sub(r"^[BCDFGJKLMPQRSTVWXYZ]\s+(?=[A-Z][a-z])", "", cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,_|~`^•·")
 
@@ -116,6 +141,43 @@ def normalize_ocr_text(text: str) -> str:
         return ""
 
     return cleaned
+
+
+def is_valid_subtitle_candidate(cleaned: str) -> bool:
+    """
+    Canlı altyazı kanalında (Katman 1) 3D tabela/kamyon logolarını ('ENERGEN'),
+    2 harfli yol yansımalarını ('De Er') ve menü alt tuş çubuklarını ('Caps Hide Menu Tab')
+    0.0ms içinde eleyerek gereksiz ağ çağrısını ve sahte çeviriyi %100 engeller.
+    """
+    if not cleaned:
+        return False
+    low = cleaned.lower()
+    if "hide menu" in low or "rockstar games" in low:
+        return False
+
+    raw_tokens = re.findall(r"[A-Za-z']+", cleaned)
+    if not raw_tokens:
+        return False
+    low_tokens = [t.lower() for t in raw_tokens]
+
+    # Menü tuş kombinasyonu satırı kontrolü ('Caps', 'Tab', 'Esc' vb. 2+ kez geçiyorsa altyazı değildir)
+    key_hits = sum(1 for t in low_tokens if t in KEYBIND_BAR_TOKENS)
+    if key_hits >= 2:
+        return False
+
+    # Tek kelimelik TAMAMI BÜYÜK HARF tabela/logo ('ENERGEN', 'SPRUNK', 'VINEWOOD') kontrolü
+    if len(raw_tokens) == 1:
+        tok = raw_tokens[0]
+        if tok.isupper() and len(tok) >= 4 and low_tokens[0] not in SHORT_VALID_ENGLISH_EXCLAMATIONS:
+            if not cleaned.endswith(("!", "?", ".")):
+                return False
+
+    # Kısa (1-2 kelimelik) ve hiçbir bilinen diyalog kelimesi içermeyen çok kısa hece gürültüsü ('De Er', 'La To')
+    if len(low_tokens) <= 2 and all(len(t) <= 3 for t in low_tokens):
+        if not any(t in CORE_DIALOGUE_STOPWORDS or t in SHORT_VALID_ENGLISH_EXCLAMATIONS for t in low_tokens):
+            return False
+
+    return True
 
 
 def is_similar_text(a: str, b: str, threshold: float = 0.90) -> bool:
