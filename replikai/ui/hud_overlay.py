@@ -152,7 +152,9 @@ class SpatialHUDOverlay(QWidget):
         self._live_translated = cleaned
         self._live_original = (original or "").strip()
         self.ensure_topmost()
-        self._sub_hide_timer.start(7000)
+        # Cümle uzunluğuna göre dinamik emniyet zamanlayıcısı (normalde pipeline ~50ms içinde anında kapatır)
+        hold_ms = max(2600, min(5200, len(cleaned) * 85))
+        self._sub_hide_timer.start(hold_ms)
         self.update()
 
     def clear_live_subtitle(self) -> None:

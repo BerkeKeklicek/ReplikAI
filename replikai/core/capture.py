@@ -29,8 +29,14 @@ class ScreenCapturer:
     def __init__(self) -> None:
         self._tls = threading.local()
         self._last_subtitle_mask_small: Optional[np.ndarray] = None
+        self._active_sub_rect: Optional[Tuple[int, int, int, int]] = None
+        self._active_sub_fp: Optional[np.ndarray] = None
+        self._active_sub_mass: int = 0
+        self._vanish_streak: int = 0
         self._unrecognized_retries: int = 0
         self.subtitle_currently_visible: bool = False
+        self.active_subtitle_just_vanished: bool = False
+        self.active_subtitle_just_changed: bool = False
         self.last_effective_region: Optional[Dict[str, int]] = None
 
     def _get_mss(self):
@@ -42,8 +48,50 @@ class ScreenCapturer:
 
     def reset_state(self) -> None:
         self._last_subtitle_mask_small = None
+        self._active_sub_rect = None
+        self._active_sub_fp = None
+        self._active_sub_mass = 0
+        self._vanish_streak = 0
         self._unrecognized_retries = 0
         self.subtitle_currently_visible = False
+        self.active_subtitle_just_vanished = False
+        self.active_subtitle_just_changed = False
+
+    def clear_active_subtitle_footprint(self) -> None:
+        self._active_sub_rect = None
+        self._active_sub_fp = None
+        self._active_sub_mass = 0
+        self._vanish_streak = 0
+
+    def lock_active_subtitle_footprint(
+        self,
+        img: Image.Image,
+        tight_rect: Optional[Tuple[int, int, int, int]],
+    ) -> None:
+        """
+        Tanınan İngilizce altyazının TAM piksel kutusunu (`tight_rect`) kilitler.
+        Böylece arka planda güneşli yol/far parlaması olsa bile o cümlenin kapandığı veya
+        başka cümleye geçtiği <40ms içinde kesin olarak anlaşılır!
+        """
+        if tight_rect is None:
+            return
+        rgb_arr = np.asarray(img.convert("RGB"))
+        h, w = rgb_arr.shape[:2]
+        tx, ty, tw, th = tight_rect
+        x1 = max(0, int(tx) - 4)
+        y1 = max(0, int(ty) - 2)
+        x2 = min(w, int(tx + tw) + 4)
+        y2 = min(h, int(ty + th) + 2)
+        if (x2 - x1) < 16 or (y2 - y1) < 8:
+            return
+        sub_mask = self.extract_outlined_subtitle_mask(rgb_arr[y1:y2, x1:x2])
+        mass = int(np.count_nonzero(sub_mask))
+        if mass < 12:
+            return
+        self._active_sub_rect = (x1, y1, x2, y2)
+        self._active_sub_mass = mass
+        self._active_sub_fp = cv2.resize(sub_mask, (128, 24), interpolation=cv2.INTER_AREA) > 18
+        self._vanish_streak = 0
 
     def allow_fadein_recheck(self) -> None:
         """
@@ -101,10 +149,13 @@ class ScreenCapturer:
         eff = map_region_to_game_window(region, target_hwnd)
         self.last_effective_region = eff
 
-        left = max(0, int(eff.get("left", 250)))
-        top = max(0, int(eff.get("top", 790)))
-        width = max(100, int(eff.get("width", 1420)))
-        height = max(40, int(eff.get("height", 280)))
+        left = max(0, int(eff.get("left", 420)))
+        top = max(0, int(eff.get("top", 870)))
+        width = max(100, int(eff.get("width", 1080)))
+        height = max(40, int(eff.get("height", 192)))
+
+        self.active_subtitle_just_vanished = False
+        self.active_subtitle_just_changed = False
 
         sct = self._get_mss()
         monitor = {"left": left, "top": top, "width": width, "height": height}
@@ -122,6 +173,43 @@ class ScreenCapturer:
             else float(active_pixels)
         )
 
+        # Aktif gösterilen altyazının kendi sıkı kutusunu (tight_rect) kontrol et:
+        # Yolda beyaz şerit/far olsa bile altyazı kapandıysa veya değiştiyse ANINDA (<45ms) yakala!
+        if not force and self._active_sub_rect is not None and self._active_sub_fp is not None:
+            ax1, ay1, ax2, ay2 = self._active_sub_rect
+            h_cur, w_cur = sub_mask.shape[:2]
+            if ax2 <= w_cur and ay2 <= h_cur:
+                box_mask = sub_mask[ay1:ay2, ax1:ax2]
+                cur_fp = cv2.resize(box_mask, (128, 24), interpolation=cv2.INTER_AREA) > 18
+                overlap = int(np.count_nonzero(cur_fp & self._active_sub_fp))
+                orig_ones = max(1, int(np.count_nonzero(self._active_sub_fp)))
+                retention = float(overlap) / float(orig_ones)
+                union_ones = max(1, int(np.count_nonzero(cur_fp | self._active_sub_fp)))
+                xor_ratio_box = float(np.count_nonzero(cur_fp ^ self._active_sub_fp)) / float(union_ones)
+
+                if retention < 0.38:
+                    # Eski cümle ekrandan kalktı! Peki yerine yeni bir cümle mi geldi yoksa tamamen mi kapandı?
+                    if active_pixels < 28 or band_energy < 24.0:
+                        self._vanish_streak += 1
+                        if self._vanish_streak >= 2:
+                            self.subtitle_currently_visible = False
+                            self.active_subtitle_just_vanished = True
+                            self.clear_active_subtitle_footprint()
+                            self._last_subtitle_mask_small = None
+                            return None, 0.0
+                    else:
+                        # Eski cümle kalktı VE ekranda yeni bir satır var -> Eski çeviriyi ANINDA kapatıp yenisini oku!
+                        self.active_subtitle_just_changed = True
+                        self.clear_active_subtitle_footprint()
+                        self._last_subtitle_mask_small = None
+                elif xor_ratio_box > 0.42:
+                    # Aynı kutu hizasında cümle başka bir cümleye dönüştü!
+                    self.active_subtitle_just_changed = True
+                    self.clear_active_subtitle_footprint()
+                    self._last_subtitle_mask_small = None
+                else:
+                    self._vanish_streak = 0
+
         # Kısa altyazıları ("Hey!", "Wait!", "Yeah.") kaçırmayacak hassas eşik
         if not force and (active_pixels < 26 or band_energy < 22.0):
             self.subtitle_currently_visible = False
@@ -131,8 +219,7 @@ class ScreenCapturer:
 
         self.subtitle_currently_visible = True
 
-        # 320x80 çözünürlükte harf şekillerini koruyarak fark ölç (160x40'ta iki farklı cümle 3px bulanık
-        # çizgiye dönüşüp birbirinin aynısı sanılıyordu!)
+        # 320x80 çözünürlükte harf şekillerini koruyarak fark ölç
         small_mask = cv2.resize(sub_mask, (320, 80), interpolation=cv2.INTER_AREA).astype(np.float32)
 
         diff_score = 999.0
@@ -150,19 +237,9 @@ class ScreenCapturer:
             )
             diff_score = max(xor_ratio * 26.0, l1_active / 6.5)
 
-        eff_threshold = min(1.5, float(diff_threshold))
+        eff_threshold = min(1.4, float(diff_threshold))
         if not force and diff_score < eff_threshold:
             return None, diff_score
-
-        if not force and not is_game_active_in_foreground(target_hwnd):
-            time.sleep(0.045)
-            sct_next = sct.grab(monitor)
-            bgra_next = np.asarray(sct_next, dtype=np.uint8)
-            rgb_next = bgra_next[:, :, [2, 1, 0]].copy()
-            mask_next = self.extract_outlined_subtitle_mask(rgb_next)
-            if int(np.count_nonzero(mask_next)) >= 26:
-                rgb_arr = rgb_next
-                small_mask = cv2.resize(mask_next, (320, 80), interpolation=cv2.INTER_AREA).astype(np.float32)
 
         self._last_subtitle_mask_small = small_mask
         return Image.fromarray(rgb_arr), diff_score

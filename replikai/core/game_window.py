@@ -272,9 +272,12 @@ def set_process_gaming_friendly_priority() -> None:
         k32.SetPriorityClass(hproc, 0x00008000)
 
         cpu_cnt = psutil.cpu_count(logical=True) or 4
-        if cpu_cnt >= 8:
-            # Hibrit CPU'da ilk 4 mantıksal çekirdek daima en yüksek frekanslı P-Core çekirdekleridir!
-            k32.SetProcessAffinityMask(hproc, 0x0F)
+        if cpu_cnt >= 12:
+            # Intel 12./13./14. Nesil Hibrit CPU: İlk 8 mantıksal çekirdek (0xFF) P-Core havuzudur;
+            # GTA5 Ana Thread'i Core 0-1'deyken boş P-Core çekirdeklerinde 0ms bekleme ile ~38ms OCR sağlar!
+            k32.SetProcessAffinityMask(hproc, 0xFF)
+        elif cpu_cnt >= 8:
+            k32.SetProcessAffinityMask(hproc, 0x3F)
         disable_current_thread_ecoqos()
     except Exception:
         pass

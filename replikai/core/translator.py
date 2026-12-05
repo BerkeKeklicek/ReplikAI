@@ -13,6 +13,7 @@ Desteklenen Motorlar:
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import logging
 import re
 import socket
@@ -26,6 +27,7 @@ import urllib3.util.connection as urllib3_cn
 
 from replikai.config import AppConfig, GAME_PROFILES
 from replikai.core.cache import normalize_ocr_text
+from replikai.core.game_window import disable_current_thread_ecoqos
 
 logger = logging.getLogger(__name__)
 
@@ -38,18 +40,35 @@ class GameTranslator:
     Sahne Hafızalı, Bağlam Duyarlı ve HTTP 429 Korumalı Yapay Zeka Çeviri Motoru.
     """
 
+    FAST_RING_HOSTS = (
+        "clients5.google.com",
+        "clients4.google.com",
+        "clients2.google.com",
+        "clients1.google.com",
+    )
+
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self._context_history: Deque[Tuple[str, str, float]] = deque(maxlen=6)
-        self._sub_lock = threading.Lock()
-        self._batch_lock = threading.Lock()
-        self._cooldown_until: Dict[str, float] = {}
-        self._last_sub_net_ts: float = 0.0
-        self._keepalive_started: bool = False
+        self._ring_sessions: List[requests.Session] = [self._create_fast_session() for _ in self.FAST_RING_HOSTS]
+        self._ring_locks: List[threading.Lock] = [threading.Lock() for _ in self.FAST_RING_HOSTS]
+        self._ring_last_ts: List[float] = [0.0 for _ in self.FAST_RING_HOSTS]
+        self._ring_idx: int = 0
+        self._ring_idx_lock = threading.Lock()
 
-        # Canlı altyazı (Katman 1) ve Menü/HUD (Katman 2/3) için BİRBİRİNİ ASLA BEKLETMEYEN 2 ayrı oturum!
-        self._session = self._create_fast_session()
+        self._gtx_session = self._create_fast_session()
+        self._gtx_lock = threading.Lock()
         self._batch_session = self._create_fast_session()
+        self._batch_lock = threading.Lock()
+        self._session = self._ring_sessions[0]
+
+        self._cooldown_until: Dict[str, float] = {}
+        self._keepalive_started: bool = False
+        self._hedge_pool = ThreadPoolExecutor(
+            max_workers=4,
+            thread_name_prefix="replikai_tr",
+            initializer=disable_current_thread_ecoqos,
+        )
 
     @staticmethod
     def _create_fast_session() -> requests.Session:
@@ -76,41 +95,45 @@ class GameTranslator:
 
     def _keepalive_loop(self) -> None:
         """
-        Google `clients5` sunucusu ~2.6 saniye boşta kalan TLS soketini kapattığı için,
-        1.8 saniyede bir yalnızca hat boştaysa soketi sıcak tutar -> her altyazı ~85ms içinde anında çevrilir!
+        4'lü Round-Robin sunucu halkasındaki (`clients5/4/2/1`) tüm TLS 1.3 soketlerini sürekli sıcak tutar;
+        böylece peş peşe hızlı konuşma sahnelerinde her yeni cümle boş ve sıcak bir soketten anında çevrilir!
         """
         while True:
-            time.sleep(1.8)
-            if (time.monotonic() - self._last_sub_net_ts) < 1.7:
-                continue
-            if not self._is_endpoint_ready("clients5"):
-                continue
-            if not self._sub_lock.acquire(blocking=False):
-                continue
-            try:
-                self._session.get(
-                    "https://clients5.google.com/translate_a/t",
-                    params={"client": "dict-chrome-ex", "sl": "en", "tl": "tr", "q": "ok"},
-                    timeout=1.4,
-                )
-                self._last_sub_net_ts = time.monotonic()
-            except Exception:
-                pass
-            finally:
-                self._sub_lock.release()
+            time.sleep(1.7)
+            now = time.monotonic()
+            for idx, host in enumerate(self.FAST_RING_HOSTS):
+                if (now - self._ring_last_ts[idx]) < 1.6 or not self._is_endpoint_ready(host):
+                    continue
+                if self._ring_locks[idx].acquire(blocking=False):
+                    try:
+                        self._ring_sessions[idx].get(
+                            f"https://{host}/translate_a/t",
+                            params={"client": "dict-chrome-ex", "sl": "en", "tl": "tr", "q": "ok"},
+                            timeout=1.2,
+                        )
+                        self._ring_last_ts[idx] = time.monotonic()
+                    except Exception:
+                        pass
+                    finally:
+                        self._ring_locks[idx].release()
 
     def warmup(self) -> None:
-        """IPv4 Keep-Alive TLS 1.3 oturumunu açar ve arka plan sıcak-tutma döngüsünü başlatır."""
-        with self._sub_lock:
-            try:
-                self._session.get(
-                    "https://clients5.google.com/translate_a/t",
-                    params={"client": "dict-chrome-ex", "sl": "en", "tl": "tr", "q": "ok"},
-                    timeout=1.8,
-                )
-                self._last_sub_net_ts = time.monotonic()
-            except Exception:
-                pass
+        """4'lü IPv4 Keep-Alive TLS 1.3 soket halkasını paralel olarak ısıtır."""
+        def _warm_one(idx: int) -> None:
+            host = self.FAST_RING_HOSTS[idx]
+            with self._ring_locks[idx]:
+                try:
+                    self._ring_sessions[idx].get(
+                        f"https://{host}/translate_a/t",
+                        params={"client": "dict-chrome-ex", "sl": "en", "tl": "tr", "q": "ok"},
+                        timeout=1.5,
+                    )
+                    self._ring_last_ts[idx] = time.monotonic()
+                except Exception:
+                    pass
+
+        futs = [self._hedge_pool.submit(_warm_one, i) for i in range(len(self.FAST_RING_HOSTS))]
+        wait(futs, timeout=2.0)
         if not self._keepalive_started:
             self._keepalive_started = True
             threading.Thread(target=self._keepalive_loop, daemon=True).start()
@@ -206,6 +229,23 @@ class GameTranslator:
                 self._context_history[-1] = (source, translated, now)
                 return
         self._context_history.append((source, translated, now))
+
+    @staticmethod
+    def _preprocess_game_slang_for_mt(text: str) -> str:
+        """
+        Hızlı sinirsel motorun kelime-kelime saçma çevirdiği GTA / RDR / Sokak argosu kalıplarını
+        (ör. `'Holla at the beep'` -> `'Bip sesine merhaba'`, `'calling the score off'` -> `'skoru iptal'`)
+        çeviri öncesi doğal anlam karşılıklarına dönüştürür (~0.02ms).
+        """
+        s = text
+        s = re.sub(r"\b[Hh]olla(?:r)?\s+at\s+the\s+beep\b", "leave a message after the beep", s)
+        s = re.sub(r"\bbusy\s+with\s+it\b(?=\.?\s*(?:leave|holla))", "currently busy", s, flags=re.IGNORECASE)
+        s = re.sub(r"\bcalling\s+the\s+(whole\s+)?score\s+off\b", r"canceling the \1heist", s, flags=re.IGNORECASE)
+        s = re.sub(r"\bcall\s+the\s+(whole\s+)?score\s+off\b", r"cancel the \1heist", s, flags=re.IGNORECASE)
+        s = re.sub(r"\bbig\s+score\b", "big heist", s, flags=re.IGNORECASE)
+        s = re.sub(r"\blose\s+the\s+heat\b", "lose the police", s, flags=re.IGNORECASE)
+        s = re.sub(r"\bmy\s+bad\b", "my mistake, sorry", s, flags=re.IGNORECASE)
+        return s
 
     def _refine_contextual_dialogue(self, source: str, translated: str) -> str:
         out = (translated or "").strip()
@@ -326,20 +366,20 @@ class GameTranslator:
         out = data.get("response", "").strip()
         return out or None
 
-    def _call_clients5(self, text: str, tl: str) -> Optional[str]:
-        """Birincil Ultra-Hızlı Motor (~85ms Sıcak IPv4 Keep-Alive, Menü/HUD isteklerinden yalıtılmış!)."""
-        if not self._is_endpoint_ready("clients5"):
+    def _call_ring_host(self, idx: int, text: str, tl: str) -> Optional[str]:
+        host = self.FAST_RING_HOSTS[idx]
+        if not self._is_endpoint_ready(host):
             return None
         try:
-            with self._sub_lock:
-                resp = self._session.get(
-                    "https://clients5.google.com/translate_a/t",
+            with self._ring_locks[idx]:
+                resp = self._ring_sessions[idx].get(
+                    f"https://{host}/translate_a/t",
                     params={"client": "dict-chrome-ex", "sl": "auto", "tl": tl, "q": text},
-                    timeout=1.6,
+                    timeout=1.5,
                 )
-                self._last_sub_net_ts = time.monotonic()
+                self._ring_last_ts[idx] = time.monotonic()
             if resp.status_code == 429:
-                self._trip_cooldown("clients5", 75.0)
+                self._trip_cooldown(host, 75.0)
                 return None
             resp.raise_for_status()
             data = resp.json()
@@ -354,19 +394,19 @@ class GameTranslator:
                 if isinstance(first, str):
                     return first.strip() or None
         except Exception as exc:
-            logger.debug("clients5 hatası: %s", exc)
+            logger.debug("%s hatası: %s", host, exc)
         return None
 
     def _call_gtx(self, text: str, tl: str) -> Optional[str]:
-        """İkincil Yedek Motor (`translate.googleapis.com`, HTTP 429 devre kesicili)."""
+        """İkincil Sıcak Yedek Motor (`translate.googleapis.com`, bağımsız `_gtx_session` soketiyle paralel çalışır!)."""
         if not self._is_endpoint_ready("gtx"):
             return None
         try:
-            with self._sub_lock:
-                resp = self._session.get(
+            with self._gtx_lock:
+                resp = self._gtx_session.get(
                     "https://translate.googleapis.com/translate_a/single",
                     params={"client": "gtx", "sl": "auto", "tl": tl, "dt": "t", "q": text},
-                    timeout=1.8,
+                    timeout=1.6,
                 )
             if resp.status_code == 429:
                 self._trip_cooldown("gtx", 120.0)
@@ -389,12 +429,11 @@ class GameTranslator:
         if not self._is_endpoint_ready("mymemory"):
             return None
         try:
-            with self._sub_lock:
-                resp = self._session.get(
-                    "https://api.mymemory.translated.net/get",
-                    params={"q": text[:450], "langpair": f"en|{tl}"},
-                    timeout=2.2,
-                )
+            resp = self._gtx_session.get(
+                "https://api.mymemory.translated.net/get",
+                params={"q": text[:450], "langpair": f"en|{tl}"},
+                timeout=2.2,
+            )
             if resp.status_code == 429:
                 self._trip_cooldown("mymemory", 120.0)
                 return None
@@ -409,19 +448,46 @@ class GameTranslator:
 
     def _translate_free_fast(self, text: str) -> Optional[str]:
         """
-        3 Kademeli Sıfır-429 Hızlı Çeviri Şelalesi:
-        `clients5 (~105ms)` -> `gtx` -> `mymemory`. Hiçbir zaman HTTP 429 istisnası fırlatmaz!
+        4-Sunuculu Sıcak Round-Robin + 210ms Hedged Yarış Mimarisi:
+        - Akıcı diyaloglarda ardışık her cümle farklı bir sıcak sokete (`clients5` -> `clients4` -> `clients2` -> `clients1`)
+          gider; önceki cümlenin soketini ASLA beklemez ve sunucu hız kısıtlamasına takılmaz!
+        - Birincil soket 210ms içinde dönmezse bir sonraki boş sıcak soket paralel ateşlenir ve İLK DÖNEN alınır!
         """
         tl = self._target_code()
-        res = self._call_clients5(text, tl)
-        if res is not None:
-            return res
+        prepared = self._preprocess_game_slang_for_mt(text)
 
-        res = self._call_gtx(text, tl)
-        if res is not None:
-            return res
+        with self._ring_idx_lock:
+            idx1 = self._ring_idx % len(self.FAST_RING_HOSTS)
+            idx2 = (idx1 + 1) % len(self.FAST_RING_HOSTS)
+            self._ring_idx = (self._ring_idx + 2) % len(self.FAST_RING_HOSTS)
 
-        return self._call_mymemory(text, tl)
+        f1 = self._hedge_pool.submit(self._call_ring_host, idx1, prepared, tl)
+        done, _ = wait([f1], timeout=0.210, return_when=FIRST_COMPLETED)
+        if done:
+            res = f1.result()
+            if res is not None:
+                return res
+
+        f2 = self._hedge_pool.submit(self._call_ring_host, idx2, prepared, tl)
+        pending = [f2] if f1.done() else [f1, f2]
+        done2, rest = wait(pending, timeout=1.4, return_when=FIRST_COMPLETED)
+        for f in done2:
+            res = f.result()
+            if res is not None:
+                return res
+        for f in rest:
+            try:
+                res = f.result(timeout=0.8)
+                if res is not None:
+                    return res
+            except Exception:
+                pass
+
+        res_gtx = self._call_gtx(prepared, tl)
+        if res_gtx is not None:
+            return res_gtx
+
+        return self._call_mymemory(prepared, tl)
 
     def translate_batch(self, texts: List[str]) -> List[str]:
         """

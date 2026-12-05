@@ -39,6 +39,7 @@ if not _pipe_logger.handlers:
 from replikai.config import AppConfig
 from replikai.core.cache import (
     TranslationCache,
+    is_same_active_subtitle,
     is_similar_text,
     is_valid_subtitle_candidate,
     normalize_ocr_text,
@@ -347,16 +348,24 @@ class TranslationPipeline:
             target_hwnd=self.target_hwnd,
         )
 
-        if not force and not self.capturer.subtitle_currently_visible:
+        if not force and (self.capturer.active_subtitle_just_vanished or not self.capturer.subtitle_currently_visible):
             self._empty_ticks += 1
             self._idle_cycles += 1
-            if self._empty_ticks >= 12 and self._subtitle_shown:
+            # İngilizce altyazı ekrandan kalktığı AN (~50ms / 2 tick, eski 12 tick = 1000ms yerine!) Türkçe yazıyı kapat!
+            if (self.capturer.active_subtitle_just_vanished or self._empty_ticks >= 2) and self._subtitle_shown:
                 self._subtitle_shown = False
                 self._last_ocr_text = ""
                 self._prev_clause_text = ""
+                self.capturer.clear_active_subtitle_footprint()
                 if self.on_clear:
                     self.on_clear()
             return None
+
+        # Bir metinden diğer metne geçildiği AN (yeni cümle OCR/Ağ aşamasındayken bile) eski metni ANINDA ekrandan kapat!
+        if not force and self.capturer.active_subtitle_just_changed and self._subtitle_shown:
+            self._subtitle_shown = False
+            if self.on_clear:
+                self.on_clear()
 
         if img is None:
             self._idle_cycles += 1
@@ -374,7 +383,7 @@ class TranslationPipeline:
                 self.capturer.allow_fadein_recheck()
             return None
 
-        # 3D yol/plaka/far yansıması, tabela logosu ('ENERGEN') ve tuş çubuğu gürültülerini 0.0ms'de ele:
+        # 3D yol/plaka/far yansıması, tabela logosu ('ENERGEN'), yapışık bozuk kare ve tuş çubuğu gürültülerini 0.0ms'de ele:
         alpha_chars = [c for c in cleaned if c.isalpha()]
         has_vowel = any(c.lower() in "aeiouy" for c in alpha_chars)
         if len(alpha_chars) < 3 or not has_vowel or not is_valid_subtitle_candidate(cleaned):
@@ -383,8 +392,9 @@ class TranslationPipeline:
             return None
 
         self.capturer.mark_recognized_ok()
+        self.capturer.lock_active_subtitle_footprint(img, self.ocr.last_tight_rect)
         self._empty_ticks = 0
-        if not force and is_similar_text(cleaned, self._last_ocr_text, threshold=0.88):
+        if not force and self._subtitle_shown and is_same_active_subtitle(cleaned, self._last_ocr_text):
             return None
 
         # Dinamik Kurgulu Cümle Birleştirici ("Whoever wins this" -> "let's team up")
@@ -667,9 +677,10 @@ class TranslationPipeline:
                     self.on_status(f"Hata: {exc}")
 
             elapsed = time.perf_counter() - t_start
-            base_interval = 0.045
-            adaptive_interval = 0.080 if self._idle_cycles >= 30 else base_interval
-            sleep_for = max(0.012, adaptive_interval - elapsed)
+            # 28ms (~36 FPS) ultra-hızlı tepki: Altyazı çıktığı veya kapandığı AN gecikmesiz yakalar!
+            base_interval = 0.028
+            adaptive_interval = 0.055 if self._idle_cycles >= 45 else base_interval
+            sleep_for = max(0.008, adaptive_interval - elapsed)
             time.sleep(sleep_for)
 
     def _hud_loop(self) -> None:

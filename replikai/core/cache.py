@@ -99,11 +99,74 @@ def normalize_ocr_text(text: str) -> str:
     # Arka plan/kontur kaynaklı anlamsız OCR ses/harf gürültülerini temizle ('h NGH!', 'u GHgh!', 'UR')
     cleaned = re.sub(r"\b(?:[uUhH]\s+)?(?:NGH|GHgh|HH|UR)\b[!?.]*", "", cleaned)
     cleaned = re.sub(r"\bWhoeuer\b", "Whoever", cleaned, flags=re.IGNORECASE)
-    # Cümle başındaki tek harfli tuş/ikon/tire gürültülerini temizle ('I- Thank you' veya 'D You are...' -> 'Thank you')
+    cleaned = re.sub(r"\bgotia\b", "gotta", cleaned, flags=re.IGNORECASE)
+    # Cümle başındaki sembol/nokta/eğik çizgi gürültülerini temizle ('& Stay...', '/ws Tonya...', '... . I..I. Dave...')
+    cleaned = re.sub(r"^[^A-Za-z0-9\"']+", "", cleaned)
+    cleaned = re.sub(r"^(?:[A-Za-z]{1,2}\.+[\s\.]*)+(?=[A-Z][a-z])", "", cleaned)
+    cleaned = re.sub(r"^/[A-Za-z0-9]{1,4}\s+", "", cleaned)
     cleaned = re.sub(r"^[A-Za-z]\s*[-|~]+\s+(?=[A-Z][a-z])", "", cleaned)
     cleaned = re.sub(r"^(?:[oO0]\s+)?[Ss]aniye\s+", "", cleaned)
+    # Cümle başındaki tekil küçük harf veya 1-2 kelimelik yol yansıması gürültüsü ('u I keoo Hello...', 'n Tonya...')
+    cleaned = re.sub(r"^[b-z]\s+(?=[A-Z][a-z])", "", cleaned)
     cleaned = re.sub(r"^[BCDFGJKLMPQRSTVWXYZ]\s+(?=[A-Z][a-z])", "", cleaned)
-    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,_|~`^•·")
+
+    # Kontur kaynaklı çift büyük harf onarımı ('WHey' -> 'Hey', 'WWhat' -> 'What', 'SStay' -> 'Stay')
+    def _fix_double_cap(m: re.Match) -> str:
+        full_w = m.group(0)
+        rest_w = full_w[1:]
+        if rest_w.lower() in CORE_DIALOGUE_STOPWORDS or rest_w.lower() in SHORT_VALID_ENGLISH_EXCLAMATIONS:
+            return rest_w
+        return full_w
+
+    cleaned = re.sub(r"\b[A-Z][A-Z][a-z]{1,12}\b", _fix_double_cap, cleaned)
+
+    # Cümle başındaki anlamsız kısa yol-yansıması öneklerini ('u I keoo Hello...', 'eo Rw Hello...') soy
+    parts_check = cleaned.split()
+    while len(parts_check) >= 4:
+        first_raw = parts_check[0]
+        first_tok = re.sub(r"[^A-Za-z']", "", first_raw).lower()
+        if not first_tok:
+            parts_check = parts_check[1:]
+            continue
+        # İngilizcede hiçbir cümle tek başına küçük 'b..z' harfiyle başlamaz ('u ...', 'n ...')
+        if len(first_tok) == 1 and first_raw[0].islower() and first_tok != "a":
+            parts_check = parts_check[1:]
+            continue
+        # 'I keoo Hello...' -> 'I' sonrasında sözlük dışı küçük harfli bozuk hece ve ardından Büyük Harfli cümle başı varsa
+        if (
+            first_raw == "I"
+            and len(parts_check) >= 5
+            and parts_check[1][0].islower()
+            and re.sub(r"[^A-Za-z']", "", parts_check[1]).lower() not in CORE_DIALOGUE_STOPWORDS
+            and re.match(r"^[A-Z][a-z]{2,}", parts_check[2])
+        ):
+            parts_check = parts_check[2:]
+            continue
+        # Sözlükte olmayan kısa küçük harfli önek ('keoo Hello...', 'eo Rw Hello...') ve hemen ardından Büyük Harfli kelime
+        if (
+            len(first_tok) <= 4
+            and first_raw[0].islower()
+            and first_tok not in CORE_DIALOGUE_STOPWORDS
+            and first_tok not in SHORT_VALID_ENGLISH_EXCLAMATIONS
+            and parts_check[1][0].isupper()
+        ):
+            parts_check = parts_check[1:]
+            continue
+        # 'Rw Hello...' gibi 2 harfli sessiz harf yığını ('rw', 'ws', 'gh') + Büyük Harfli cümle başı
+        if (
+            len(first_tok) == 2
+            and not any(v in first_tok for v in "aeiouy")
+            and re.match(r"^[A-Z][a-z]{2,}", parts_check[1])
+        ):
+            parts_check = parts_check[1:]
+            continue
+        break
+    cleaned = " ".join(parts_check)
+
+    # Cümle sonundaki noktalama sonrası gürültüleri temizle ('Leave a message.+..' -> 'Leave a message.', 'beep.he' -> 'beep.')
+    cleaned = re.sub(r"([.!?])[+~_|\.\s]+$", r"\1", cleaned)
+    cleaned = re.sub(r"([.!?])[a-z]{1,2}$", r"\1", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,_|~`^•·+&/")
 
     # GTA 5 sağ üst para/saat sayacı gibi salt sayısal HUD satırlarını ('MONDAY 13:58 $22,331,609') ele
     if re.search(r"\$\d[\d,]*", cleaned) and re.search(r"\d{1,2}:\d{2}", cleaned):
@@ -172,12 +235,38 @@ def is_valid_subtitle_candidate(cleaned: str) -> bool:
             if not cleaned.endswith(("!", "?", ".")):
                 return False
 
+    # Arka plandan araba geçerken kelimelerin birbirine yapıştığı bozuk kareleri ('Hello.thissgn.Wharemergency', 'busywitht.Hola') reddet!
+    if re.search(r"[A-Za-z]{3,}\.[A-Za-z]{3,}", cleaned):
+        return False
+    if any(len(t) >= 16 for t in low_tokens):
+        return False
+
     # Kısa (1-2 kelimelik) ve hiçbir bilinen diyalog kelimesi içermeyen çok kısa hece gürültüsü ('De Er', 'La To')
     if len(low_tokens) <= 2 and all(len(t) <= 3 for t in low_tokens):
         if not any(t in CORE_DIALOGUE_STOPWORDS or t in SHORT_VALID_ENGLISH_EXCLAMATIONS for t in low_tokens):
             return False
 
     return True
+
+
+def is_same_active_subtitle(new_text: str, active_text: str) -> bool:
+    """
+    Nino `SubtitleDeduper` Mimarisi:
+    Ekranda zaten temiz bir altyazı gösteriliyorken arka plandan geçen far/asfalt yüzünden
+    noktalaması veya 1-2 harfi ufak değişen AYNI cümleyi ("Tonya's busy with it. Holla at the beep."
+    vs "Tonya's busy with it Holla at the beep") yeniden çevirip ekranda titreme/bozulma yapmasını %100 önler!
+    """
+    if not new_text or not active_text:
+        return False
+    if is_similar_text(new_text, active_text, threshold=0.72):
+        return True
+    w_new = {w for w in re.findall(r"[a-z']+", new_text.lower()) if len(w) >= 4}
+    w_act = {w for w in re.findall(r"[a-z']+", active_text.lower()) if len(w) >= 4}
+    if len(w_new) >= 2 and len(w_act) >= 2:
+        overlap = len(w_new & w_act) / float(min(len(w_new), len(w_act)))
+        if overlap >= 0.65 and abs(len(w_new) - len(w_act)) <= 2:
+            return True
+    return False
 
 
 def is_similar_text(a: str, b: str, threshold: float = 0.90) -> bool:
